@@ -13,15 +13,18 @@
 - `src/ceramic_tile_query/porosity_fit_ranker/`：防溢出温度缩放 Softmax、ECE 校准与 Helmholtz 自由能 OOD 拒识
 - `src/ceramic_tile_query/tile_lexicon_rollout/`：确定性桶分流、SQLite WAL 乐观锁灰度变更与跨模块缓存失效传播
 - `src/ceramic_tile_query/ceramic_audit_vault/`：SHA-256 哈希链审计台账与原子化 JSON 快照导出
+- `src/ceramic_tile_query/ceramic_audit_governance/`：禁代单规则版本溯源与可认性、回滚屏障下未 落账回执裁决、跨词典版本原判复现、回滚后误用单据点名
 - `src/ceramic_tile_query/core/ceramic_db.py`：SQLite WAL 存储管理、原子 JSON 写入与只读容器可写运行时路径解析
 - `src/ceramic_tile_query/pipeline.py`、`cli.py`、`server.py`：全链路编排、命令行工具与 HTTP API
 
 ## 快速运行（仅使用 Python 3.11 标准库）
 
-运行全部单元测试（共 8 个测试文件，兼容只读挂卷 `/work:ro`）：
+运行全部单元测试（共 9 个测试文件，兼容只读挂卷 `/work:ro`）：
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
+# 或使用 pytest（pyproject 已配置 pythonpath=src）
+python3 -m pytest -q
 ```
 
 运行全量样例批次演示与退化边界验证：
@@ -42,6 +45,29 @@ PYTHONPATH=src python3 -m ceramic_tile_query.cli query --text "亮面抛釉砖 �
 ```bash
 PYTHONPATH=src python3 -m ceramic_tile_query.server --host 0.0.0.0 --port 8000
 ```
+
+### 审计核验治理（规则溯源 / 回执裁决 / 原判复现 / 回滚误用）
+
+```bash
+# 查清禁代单用的是哪版规则、是否仍可认/仍生效
+curl "http://127.0.0.1:8000/api/v1/ceramic/audit/ban-trace?ban_order_id=BAN-XXXXXXXXXX"
+# 用台账内 pinned 规则快照跨词典版本复现原判
+curl -X POST http://127.0.0.1:8000/api/v1/ceramic/audit/ban-reproduce \
+  -H 'Content-Type: application/json' -d '{"ban_order_id":"BAN-XXXXXXXXXX"}'
+# 回滚（写入 rollback fence 屏障并即时清空下游旧规缓存）
+curl -X POST http://127.0.0.1:8000/api/v1/ceramic/rollout/transition \
+  -H 'Content-Type: application/json' \
+  -d '{"action":"rollback","target_baseline_id":"ed-2026-11-stable"}'
+# 裁决已算完却未落账的回执（VALID/INVALID + 排序依据），可补落账/记误用事件
+curl -X POST http://127.0.0.1:8000/api/v1/ceramic/audit/receipts/adjudicate \
+  -H 'Content-Type: application/json' -d '{"commit_valid":true,"record_misuse":true}'
+# 点名回滚生效后误用撤下规则的单据
+curl "http://127.0.0.1:8000/api/v1/ceramic/audit/rollback-misuse"
+# 聚合核验视图
+curl "http://127.0.0.1:8000/api/v1/ceramic/audit/governance"
+```
+
+CLI 等价入口：`audit-ban-trace`、`audit-ban-reproduce`、`audit-adjudicate-receipts`、`audit-rollback-misuse`、`audit-governance`。仅调灰度放量比例（`canary_pct`）而规则正文指纹不变时，改写格网与湿区策略缓存按 `rule_fingerprint` 内容寻址复用，`evicted_caches` 中两个规则模块计数为 `0`。
 
 ## Docker Compose 部署
 

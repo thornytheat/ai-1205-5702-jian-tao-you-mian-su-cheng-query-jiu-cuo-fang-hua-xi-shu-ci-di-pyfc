@@ -15,6 +15,7 @@
 | `吸水率适配与 OOD 排序` | 运行防溢出温度缩放 Softmax、ECE 温度拟合与 Helmholtz 自由能 OOD 拒识 | `src/ceramic_tile_query/porosity_fit_ranker/absorption_scorer.py` `src/ceramic_tile_query/porosity_fit_ranker/contracts.py` `src/ceramic_tile_query/porosity_fit_ranker/service.py` | `tests/test_porosity_fit_ranker.py` |
 | `词典灰度分流与跨模块失效` | 执行确定性桶分流、乐观锁版本变更、跨模块缓存失效传播与一键回滚 | `src/ceramic_tile_query/tile_lexicon_rollout/canary_store.py` `src/ceramic_tile_query/tile_lexicon_rollout/contracts.py` `src/ceramic_tile_query/tile_lexicon_rollout/service.py` | `tests/test_tile_lexicon_rollout.py` |
 | `建陶审计与哈希链账本` | 记录查询裁决、禁代单与灰度事件，校验 SHA-256 哈希链与裁决数量守恒 | `src/ceramic_tile_query/ceramic_audit_vault/vault_journal.py` `src/ceramic_tile_query/ceramic_audit_vault/contracts.py` `src/ceramic_tile_query/ceramic_audit_vault/service.py` | `tests/test_ceramic_audit_vault.py` |
+| `审计核验治理` | 禁代单规则版本溯源与可认性、回滚屏障下未 落账回执裁决、跨词典版本原判复现、回滚后误用单据点名 | `src/ceramic_tile_query/ceramic_audit_governance/service.py` `governance_store.py` `contracts.py` | `tests/test_audit_governance.py` |
 
 ## 关键工程约束与不变量
 
@@ -28,3 +29,6 @@
 | INV-06 | 全半角/Emoji/组合字符混排导致 Span 错位：构建逐字符 NFKC-to-Raw 区间对齐表，确保 `raw[s:e] == slice` | `src/ceramic_tile_query/glaze_dialect_parser/dialect_scanner.py:80` | `tests/test_glaze_dialect_parser.py::TestGlazeDialectParser::test_nfkc_fullwidth_emoji_raw_offsets` |
 | INV-07 | 改写束搜索偏短、复读或产出非法 BIO 序列：Wu 长度惩罚 + n-gram 复读阻断 + 严格 BIO/槽位转移掩码 | `src/ceramic_tile_query/tile_alias_lattice/rewrite_lattice.py:171` | `tests/test_tile_alias_lattice.py::TestTileAliasLattice::test_length_normalized_beam_retains_multi_slot_constraints` |
 | INV-08 | 灰度升级或参数微调后下游仍复用旧缓存：变更 `(edition_id, config_hash)` 时向三个下游服务广播缓存驱逐并审计 | `src/ceramic_tile_query/tile_lexicon_rollout/service.py:56` | `tests/test_tile_lexicon_rollout.py::TestTileLexiconRollout::test_cross_module_cache_invalidation_on_canary_update` |
+| INV-09 | 仅调放量比例导致规则结果被误失效：流量参数变更前后 `rule_fingerprint`（别名规则+湿区策略正文）不变时，改写格网与湿区策略缓存按内容指纹复用，两模块驱逐计数为 0 | `src/ceramic_tile_query/tile_lexicon_rollout/service.py` `src/ceramic_tile_query/tile_alias_lattice/service.py` `src/ceramic_tile_query/wetzone_ban_guard/service.py` | `tests/test_audit_governance.py::TestTrafficPercentageOnlyReuse` |
+| INV-10 | 询单与回滚并发时落账顺序漂移：回执在路由时刻固定 `pointer_version`，回滚写入 `rule_fences` 屏障；早于屏障世代的撤下版本回执裁决 `VALID/PINNED_BEFORE_ROLLBACK_BARRIER` 并附排序依据，晚于屏障仍用撤下版本裁决 `INVALID/POST_ROLLBACK_WITHDRAWN_RULE` 并进入误用名单 | `src/ceramic_tile_query/ceramic_audit_governance/service.py` | `tests/test_audit_governance.py::TestConcurrentReceiptAdjudication` `tests/test_audit_governance.py::TestPostRollbackMisuseVerification` |
+| INV-11 | 词典改版后历史禁代单不可复现：每条裁决台账载荷固化 `rule_provenance`（版本/哈希/规则指纹/策略快照/候选规格/原单），`lexicon_edition_versions` 留存每版 payload；重放必须逐字段一致且 `ban_order_id` 相同 | `src/ceramic_tile_query/pipeline.py` `src/ceramic_tile_query/ceramic_audit_governance/service.py` | `tests/test_audit_governance.py::TestVerdictReproducibilityAcrossDictionaryEditions` |

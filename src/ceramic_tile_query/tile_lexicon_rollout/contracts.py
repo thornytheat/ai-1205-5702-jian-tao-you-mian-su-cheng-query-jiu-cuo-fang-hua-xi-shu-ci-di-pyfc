@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ceramic_tile_query.core import compute_edition_rule_fingerprint
+
 
 class StaleEditionError(RuntimeError):
     """Raised when an optimistic-locked rollout update supplies a stale version."""
@@ -29,6 +31,7 @@ class LexiconEditionRecord:
     config_hash: str
     payload: dict[str, Any]
     updated_at: str
+    rule_fingerprint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -37,6 +40,7 @@ class LexiconEditionRecord:
             "status": self.status,
             "canary_pct": self.canary_pct,
             "config_hash": self.config_hash,
+            "rule_fingerprint": self.rule_fingerprint or compute_edition_rule_fingerprint(self.payload),
             "updated_at": self.updated_at,
             "alias_rule_count": len(self.payload.get("alias_rules", [])),
             "wetzone_policy_count": len(self.payload.get("wetzone_policies", [])),
@@ -54,6 +58,8 @@ class CanaryRouteDecision:
     selected_version: int
     config_hash: str
     is_canary: bool
+    pointer_version: int | None = None
+    rule_fingerprint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -64,6 +70,8 @@ class CanaryRouteDecision:
             "selected_version": self.selected_version,
             "config_hash": self.config_hash,
             "is_canary": self.is_canary,
+            "pointer_version": self.pointer_version,
+            "rule_fingerprint": self.rule_fingerprint,
         }
 
 
@@ -79,6 +87,9 @@ class RolloutPropagationReceipt:
     evicted_caches: dict[str, int]
     audit_entry_id: str | None
     diagnostics: tuple[str, ...] = field(default_factory=tuple)
+    fence_id: str | None = None
+    cache_reuse: dict[str, Any] = field(default_factory=dict)
+    rule_fingerprint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,4 +101,7 @@ class RolloutPropagationReceipt:
             "evicted_caches": dict(self.evicted_caches),
             "audit_entry_id": self.audit_entry_id,
             "diagnostics": list(self.diagnostics),
+            "fence_id": self.fence_id,
+            "cache_reuse": dict(self.cache_reuse),
+            "rule_fingerprint": self.rule_fingerprint,
         }

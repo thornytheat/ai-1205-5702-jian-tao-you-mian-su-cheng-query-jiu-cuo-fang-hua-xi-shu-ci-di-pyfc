@@ -6,11 +6,13 @@ from pathlib import Path
 from typing import Any
 
 from ceramic_tile_query.ceramic_audit_vault import CeramicAuditVaultService
+from ceramic_tile_query.ceramic_audit_governance import AuditGovernanceService
 from ceramic_tile_query.core import (
     CeramicRuntimePaths,
     CeramicWalStore,
     atomic_write_json,
     build_runtime_paths,
+    compute_edition_rule_fingerprint,
     load_defaults_config,
     read_json_file,
 )
@@ -50,12 +52,14 @@ class CeramicQueryPipeline:
             ood_energy_threshold=float(cal_cfg.get("ood_energy_threshold", -1.35)),
         )
         self.audit_service = CeramicAuditVaultService(self.store)
+        self.governance_service = AuditGovernanceService(self.store, audit_service=self.audit_service)
         self.rollout_service = TileLexiconRolloutService(
             store=self.store,
             lattice_service=self.lattice_service,
             wetzone_service=self.wetzone_service,
             ranker_service=self.ranker_service,
             audit_service=self.audit_service,
+            governance_service=self.governance_service,
         )
 
         self.seed_data = self._load_seed_json("lexicon_editions_seed.json")
@@ -97,6 +101,7 @@ class CeramicQueryPipeline:
         """Execute full 7-module ceramic query normalization, rewrite, ban check, and ranking."""
         route = self.rollout_service.route_query(routing_key=f"{foreman_id}:{query_id}")
         edition = self.rollout_service.get_edition(route.selected_edition_id)
+        rule_fingerprint = compute_edition_rule_fingerprint(edition.payload)
 
         parsed = self.parser_service.parse_query(raw_query=raw_query, query_id=query_id, zone_hint=zone_hint)
         dialect_hints = tuple(tok.canonical_hint for tok in parsed.tokens if tok.category == "DIALECT_TERM")
@@ -136,6 +141,25 @@ class CeramicQueryPipeline:
             policies=edition.payload.get("wetzone_policies", []),
         )
 
+        # Pin the exact applied policy and candidate spec into the audit payload so the
+        # original verdict stays reproducible after the dictionary moves through editions.
+        applied_policy_snapshot: dict[str, Any] | None = None
+        if ban_order.applied_policy_id is not None:
+            for raw_policy in edition.payload.get("wetzone_policies", []):
+                if raw_policy.get("policy_id") == ban_order.applied_policy_id:
+                    applied_policy_snapshot = dict(raw_policy)
+                    break
+        candidate_spec_dict = {
+            "query_id": wet_spec.query_id,
+            "zone": wet_spec.zone,
+            "din_grade": wet_spec.din_grade,
+            "barefoot_grade": wet_spec.barefoot_grade,
+            "absorption_pct": wet_spec.absorption_pct,
+            "iso_absorption_band": wet_spec.iso_absorption_band,
+            "eval_date": wet_spec.eval_date,
+            "sku_id": wet_spec.sku_id,
+        }
+
         has_ceramic_signal = any(
             tok.category in {"DIALECT_TERM", "SLIP_DIN", "SLIP_BAREFOOT", "SLIP_PTV", "SLIP_ANGLE", "ABSORPTION_EXPR", "ISO_BAND"}
             for tok in parsed.tokens
@@ -171,6 +195,49 @@ class CeramicQueryPipeline:
             f"{lattice_res.best_hypothesis.equivalence_expression} || {profile.equivalence_formula}"
         )
 
+        audit_payload: dict[str, Any] = {
+            "zone": parsed.inferred_zone,
+            "standard_equivalence_rewrite": standard_rewrite_formula,
+            "ban_order_id": ban_order.ban_order_id,
+            "free_energy": round(rank_res.free_energy, 6),
+            "top_sku": rank_res.candidates[0].sku_id if (rank_res.candidates and not rank_res.abstained) else None,
+            "rule_provenance": {
+                "edition_id": edition.edition_id,
+                "edition_version": edition.version,
+                "config_hash": edition.config_hash,
+                "rule_fingerprint": rule_fingerprint,
+                "routing": route.to_dict(),
+                "applied_policy_id": ban_order.applied_policy_id,
+                "policy_snapshot": applied_policy_snapshot,
+                "candidate_spec": candidate_spec_dict,
+                "ban_order": ban_order.to_dict(),
+                "lattice_cache_hit": lattice_res.cache_hit,
+                "wetzone_cache_hit": bool(ban_order.cache_hit),
+            },
+        }
+
+        # The computation is complete; register the receipt before the hash-chained
+        # ledger append so a concurrent rollback can adjudicate the not-yet-journaled
+        # receipt against its fence. When record_audit=False the receipt intentionally
+        # stays COMPUTED_PENDING_LEDGER for explicit adjudication/settlement.
+        receipt = self.governance_service.register_receipt(
+            query_id=query_id,
+            routing_key=f"{foreman_id}:{query_id}",
+            foreman_id=foreman_id,
+            edition_id=edition.edition_id,
+            edition_version=edition.version,
+            config_hash=edition.config_hash,
+            rule_fingerprint=rule_fingerprint,
+            applied_policy_id=ban_order.applied_policy_id,
+            ban_order_id=ban_order.ban_order_id,
+            verdict=verdict,
+            pinned_pointer_version=route.pointer_version,
+            pin_bucket=route.bucket,
+            raw_query=raw_query,
+            candidate_spec=candidate_spec_dict,
+            result_payload=audit_payload,
+        )
+
         audit_id: str | None = None
         if record_audit:
             entry = self.audit_service.record_query_evaluation(
@@ -178,15 +245,14 @@ class CeramicQueryPipeline:
                 config_hash=edition.config_hash,
                 query_id=query_id,
                 verdict=verdict,
-                payload={
-                    "zone": parsed.inferred_zone,
-                    "standard_equivalence_rewrite": standard_rewrite_formula,
-                    "ban_order_id": ban_order.ban_order_id,
-                    "free_energy": round(rank_res.free_energy, 6),
-                    "top_sku": rank_res.candidates[0].sku_id if (rank_res.candidates and not rank_res.abstained) else None,
-                },
+                payload=audit_payload,
             )
             audit_id = entry.entry_id
+            self.governance_service.settle_receipt(
+                receipt.receipt_id,
+                audit_entry_id=entry.entry_id,
+                audit_seq_id=entry.seq_id,
+            )
 
         return {
             "query_id": query_id,
@@ -199,6 +265,8 @@ class CeramicQueryPipeline:
             "wetzone_ban_order": ban_order.to_dict(),
             "porosity_ranking": rank_res.to_dict(),
             "audit_entry_id": audit_id,
+            "receipt_id": receipt.receipt_id,
+            "receipt_status": "SETTLED" if record_audit else receipt.status,
         }
 
     def run_sample_batch(self) -> dict[str, Any]:
@@ -333,3 +401,25 @@ class CeramicQueryPipeline:
         atomic_write_json(export_path, checks)
         checks["exported_manifest_path"] = str(export_path)
         return checks
+
+    # ------------------------------------------------- audit governance facade
+
+    def trace_ban_order(self, **kwargs: Any) -> dict[str, Any]:
+        """Audit verification: which rule version a 禁代单 used and whether it is recognizable."""
+        return self.governance_service.trace_ban_order(**kwargs).to_dict()
+
+    def reproduce_ban_order(self, **kwargs: Any) -> dict[str, Any]:
+        """Reproduce a historical ban verdict from its pinned rule snapshot."""
+        return self.governance_service.reproduce_ban_order(**kwargs).to_dict()
+
+    def adjudicate_receipts(self, **kwargs: Any) -> dict[str, Any]:
+        """Adjudicate computed-but-unjournaled receipts against rollback fences."""
+        return self.governance_service.adjudicate_pending_receipts(**kwargs).to_dict()
+
+    def rollback_misuse_report(self, fence_id: str | None = None) -> dict[str, Any]:
+        """List post-rollback documents that misused a withdrawn rule."""
+        return self.governance_service.find_rollback_misuse(fence_id=fence_id).to_dict()
+
+    def governance_overview(self) -> dict[str, Any]:
+        """Aggregate audit-governance verification payload for the HTTP interface."""
+        return self.governance_service.governance_overview()

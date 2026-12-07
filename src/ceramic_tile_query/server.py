@@ -30,6 +30,14 @@ ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/v1/ceramic/pipeline/resolve", "summary": "Run full 7-module foreman query resolution"},
     {"method": "GET", "path": "/api/v1/ceramic/audit/verify", "summary": "Verify SHA-256 audit ledger and count conservation"},
     {"method": "GET", "path": "/api/v1/ceramic/audit/entries", "summary": "List hash-chained audit ledger entries"},
+    {"method": "GET", "path": "/api/v1/ceramic/audit/ban-trace", "summary": "Trace the rule edition/version behind a 禁代单 and its recognizability"},
+    {"method": "POST", "path": "/api/v1/ceramic/audit/ban-reproduce", "summary": "Reproduce a historical ban verdict from its pinned rule snapshot"},
+    {"method": "GET", "path": "/api/v1/ceramic/audit/receipts", "summary": "List computed-but-unjournaled receipts and adjudication state"},
+    {"method": "POST", "path": "/api/v1/ceramic/audit/receipts/register", "summary": "Register a computed receipt pending ledger settlement"},
+    {"method": "POST", "path": "/api/v1/ceramic/audit/receipts/adjudicate", "summary": "Adjudicate concurrent receipts against rollback fences with evidence"},
+    {"method": "POST", "path": "/api/v1/ceramic/audit/receipts/commit", "summary": "Journal an adjudicated-valid receipt into the hash chain"},
+    {"method": "GET", "path": "/api/v1/ceramic/audit/rollback-misuse", "summary": "Name post-rollback documents that used a withdrawn rule"},
+    {"method": "GET", "path": "/api/v1/ceramic/audit/governance", "summary": "Aggregate chain, fences, receipts, and misuse verification overview"},
 ]
 
 
@@ -63,6 +71,11 @@ class CeramicHttpHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
+
+        def _q(name: str) -> str | None:
+            values = qs.get(name)
+            return values[0] if values else None
+
         try:
             if path == "/healthz":
                 ptr = self.pipeline.rollout_service.get_rollout_status()["pointer"]
@@ -87,8 +100,40 @@ class CeramicHttpHandler(BaseHTTPRequestHandler):
                 ev_type = qs.get("event_type", [None])[0]
                 entries = [e.to_dict() for e in self.pipeline.audit_service.list_entries(limit=limit, event_type=ev_type)]
                 self._send_json(HTTPStatus.OK, {"entries": entries, "count": len(entries)})
+            elif path in {
+                "/api/v1/ceramic/audit/ban-trace",
+                "/api/v1/ceramic/audit/ban-order",
+                "/api/v1/ceramic/audit/ban-verify",
+            }:
+                trace = self.pipeline.governance_service.trace_ban_order(
+                    ban_order_id=_q("ban_order_id") or _q("id"),
+                    query_id=_q("query_id"),
+                    entry_id=_q("entry_id"),
+                    as_of=_q("as_of"),
+                )
+                if not trace.found:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"error": "BAN_ORDER_NOT_FOUND", "detail": "未找到对应禁代单/询单审计记录", "trace": trace.to_dict()},
+                    )
+                else:
+                    self._send_json(HTTPStatus.OK, trace.to_dict())
+            elif path == "/api/v1/ceramic/audit/receipts":
+                status = _q("status")
+                limit = int(_q("limit") or "500")
+                receipts = [r.to_dict() for r in self.pipeline.governance_service.list_receipts(status=status, limit=limit)]
+                self._send_json(HTTPStatus.OK, {"receipts": receipts, "count": len(receipts)})
+            elif path in {"/api/v1/ceramic/audit/rollback-misuse", "/api/v1/ceramic/audit/misuse"}:
+                report = self.pipeline.governance_service.find_rollback_misuse(fence_id=_q("fence_id"))
+                self._send_json(HTTPStatus.OK, report.to_dict())
+            elif path in {"/api/v1/ceramic/audit/governance", "/api/v1/ceramic/audit/verification"}:
+                self._send_json(HTTPStatus.OK, self.pipeline.governance_overview())
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": path})
+        except KeyError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "RESOURCE_NOT_FOUND", "detail": str(exc)})
+        except ValueError as exc:
+            self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "VALIDATION_ERROR", "detail": str(exc)})
         except Exception as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "INTERNAL_ERROR", "detail": str(exc)})
 
@@ -197,6 +242,34 @@ class CeramicHttpHandler(BaseHTTPRequestHandler):
                     record_audit=bool(body.get("record_audit", True)),
                 )
                 self._send_json(HTTPStatus.OK, res)
+            elif path in {"/api/v1/ceramic/audit/ban-reproduce", "/api/v1/ceramic/audit/reproduce-order"}:
+                report = self.pipeline.governance_service.reproduce_ban_order(
+                    ban_order_id=body.get("ban_order_id"),
+                    query_id=body.get("query_id"),
+                    entry_id=body.get("entry_id"),
+                    as_of=body.get("as_of"),
+                )
+                self._send_json(HTTPStatus.OK, report.to_dict())
+            elif path == "/api/v1/ceramic/audit/receipts/register":
+                receipt = self.pipeline.governance_service.register_receipt_dict(body)
+                self._send_json(HTTPStatus.OK, receipt.to_dict())
+            elif path in {
+                "/api/v1/ceramic/audit/receipts/adjudicate",
+                "/api/v1/ceramic/audit/verify-receipts",
+            }:
+                receipt_ids = body.get("receipt_ids")
+                if isinstance(receipt_ids, str):
+                    receipt_ids = [receipt_ids]
+                report = self.pipeline.governance_service.adjudicate_pending_receipts(
+                    fence_id=body.get("fence_id"),
+                    receipt_ids=receipt_ids,
+                    commit_valid=bool(body.get("commit_valid", False)),
+                    record_misuse=bool(body.get("record_misuse", False)),
+                )
+                self._send_json(HTTPStatus.OK, report.to_dict())
+            elif path == "/api/v1/ceramic/audit/receipts/commit":
+                entry = self.pipeline.governance_service.commit_receipt(str(body["receipt_id"]))
+                self._send_json(HTTPStatus.OK, {"audit_entry": entry.to_dict()})
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": path})
         except (StaleEditionError, StaleLatticeCacheError) as exc:

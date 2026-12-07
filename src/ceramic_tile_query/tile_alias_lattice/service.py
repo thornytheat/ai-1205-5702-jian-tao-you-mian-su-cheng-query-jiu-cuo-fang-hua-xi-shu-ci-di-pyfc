@@ -18,16 +18,24 @@ from ceramic_tile_query.tile_alias_lattice.rewrite_lattice import (
     detect_alias_cycles,
     is_valid_bio_sequence,
 )
+from ceramic_tile_query.core import compute_rule_fingerprint
 
 
 class TileAliasLatticeService:
-    """Manages compiled alias rewrite lattices with (edition_id, config_hash) cache invalidation."""
+    """Manages compiled alias rewrite lattices with (edition_id, config_hash) cache invalidation.
+
+    A secondary content-addressed index keyed by the stable alias-rule fingerprint
+    lets a pure rollout-percentage change reuse the compiled lattice even though the
+    full edition ``config_hash`` (which includes traffic parameters) is bumped.
+    """
 
     def __init__(self, beam_width: int = 5, length_alpha: float = 0.65, max_ngram_repeat: int = 1) -> None:
         self.beam_width = beam_width
         self.length_alpha = length_alpha
         self.max_ngram_repeat = max_ngram_repeat
         self._compiled_cache: dict[tuple[str, str], dict[str, list[AliasRule]]] = {}
+        self._content_cache: dict[tuple[str, str], dict[str, list[AliasRule]]] = {}
+        self._config_fingerprint: dict[tuple[str, str], str] = {}
         self._active_key: tuple[str, str] | None = None
         self._invalidation_log: list[dict[str, str]] = []
 
@@ -55,7 +63,10 @@ class TileAliasLatticeService:
             for r in rules
         ]
         compiled = compile_acyclic_lattice(parsed)
+        rule_fp = compute_rule_fingerprint(rules, [])
         self._compiled_cache[key] = compiled
+        self._content_cache[(edition_id, rule_fp)] = compiled
+        self._config_fingerprint[key] = rule_fp
         self._active_key = key
         return False
 
@@ -64,6 +75,8 @@ class TileAliasLatticeService:
         before = len(self._compiled_cache)
         if edition_id is None and config_hash is None:
             self._compiled_cache.clear()
+            self._content_cache.clear()
+            self._config_fingerprint.clear()
             self._active_key = None
         else:
             to_drop = [
@@ -72,6 +85,9 @@ class TileAliasLatticeService:
             ]
             for k in to_drop:
                 del self._compiled_cache[k]
+                fp = self._config_fingerprint.pop(k, None)
+                if fp is not None:
+                    self._content_cache.pop((k[0], fp), None)
             if self._active_key and self._active_key not in self._compiled_cache:
                 self._active_key = None
         evicted = before - len(self._compiled_cache)
@@ -95,10 +111,21 @@ class TileAliasLatticeService:
             )
         key = (edition_id, config_hash)
         cache_hit = key in self._compiled_cache
+        content_reused = False
         if not cache_hit:
             if rules is None:
                 raise StaleLatticeCacheError(f"LATTICE_CACHE_MISS_NO_RULES: {edition_id}@{config_hash[:12]}")
-            self.load_edition_lattice(edition_id, config_hash, rules)
+            rule_fp = compute_rule_fingerprint(rules, [])
+            content_key = (edition_id, rule_fp)
+            if content_key in self._content_cache:
+                # Pure traffic-parameter change: rule content identical, reuse compiled lattice.
+                compiled = self._content_cache[content_key]
+                self._compiled_cache[key] = compiled
+                self._config_fingerprint[key] = rule_fp
+                cache_hit = True
+                content_reused = True
+            else:
+                self.load_edition_lattice(edition_id, config_hash, rules)
         compiled = self._compiled_cache[key]
         hyps = decode_rewrite_beam(
             query_terms=query_terms,
@@ -107,7 +134,12 @@ class TileAliasLatticeService:
             length_alpha=self.length_alpha,
             max_ngram_repeat=self.max_ngram_repeat,
         )
-        diag = ("CACHE_HIT",) if cache_hit else ("CACHE_REBUILT",)
+        if content_reused:
+            diag = ("CACHE_HIT", "RULE_CONTENT_REUSED")
+        elif cache_hit:
+            diag = ("CACHE_HIT",)
+        else:
+            diag = ("CACHE_REBUILT",)
         return LatticeDecodeResult(
             edition_id=edition_id,
             config_hash=config_hash,

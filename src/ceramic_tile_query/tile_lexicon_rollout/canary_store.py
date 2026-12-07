@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
-from ceramic_tile_query.core import CeramicWalStore, compute_config_hash
+from ceramic_tile_query.core import (
+    CeramicWalStore,
+    compute_config_hash,
+    compute_edition_rule_fingerprint,
+)
 from ceramic_tile_query.tile_lexicon_rollout.contracts import (
     CanaryRouteDecision,
     LexiconEditionRecord,
@@ -19,6 +24,28 @@ def compute_routing_bucket(canary_edition_id: str, routing_key: str) -> int:
     """Map (canary_edition_id, routing_key) deterministically to [0, 99]."""
     digest = hashlib.sha256(f"{canary_edition_id}:{routing_key}".encode("utf-8")).hexdigest()
     return int(digest[:8], 16) % 100
+
+
+def _archive_edition_version(
+    conn: sqlite3.Connection,
+    *,
+    edition_id: str,
+    version: int,
+    config_hash: str,
+    payload_json: str,
+    change_reason: str,
+    now_iso: str,
+) -> None:
+    """Append an immutable edition version snapshot so old verdicts stay reproducible."""
+    rule_fp = compute_edition_rule_fingerprint(json.loads(payload_json))
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO lexicon_edition_versions (
+            edition_id, version, config_hash, rule_fingerprint, payload_json, change_reason, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?);
+        """,
+        (edition_id, int(version), config_hash, rule_fp, payload_json, change_reason, now_iso),
+    )
 
 
 class CanaryEditionStore:
@@ -50,13 +77,23 @@ class CanaryEditionStore:
                     cfg_hash = compute_config_hash(ed)
                     if ed_id == canary_id:
                         active_hash = cfg_hash
+                    payload_json = json.dumps(ed, ensure_ascii=False)
                     conn.execute(
                         """
                         INSERT INTO lexicon_editions (
                             edition_id, version, status, canary_pct, config_hash, payload_json, updated_at
                         ) VALUES (?, ?, ?, ?, ?, ?, ?);
                         """,
-                        (ed_id, version, status, pct, cfg_hash, json.dumps(ed, ensure_ascii=False), now_iso),
+                        (ed_id, version, status, pct, cfg_hash, payload_json, now_iso),
+                    )
+                    _archive_edition_version(
+                        conn,
+                        edition_id=ed_id,
+                        version=version,
+                        config_hash=cfg_hash,
+                        payload_json=payload_json,
+                        change_reason="seed",
+                        now_iso=now_iso,
                     )
                     if status == "ACTIVE_BASELINE":
                         baseline_id = ed_id
@@ -85,14 +122,16 @@ class CanaryEditionStore:
             conn.close()
         if row is None:
             raise KeyError(f"EDITION_NOT_FOUND: {edition_id}")
+        payload = json.loads(row["payload_json"])
         return LexiconEditionRecord(
             edition_id=row["edition_id"],
             version=int(row["version"]),
             status=row["status"],
             canary_pct=int(row["canary_pct"]),
             config_hash=row["config_hash"],
-            payload=json.loads(row["payload_json"]),
+            payload=payload,
             updated_at=row["updated_at"],
+            rule_fingerprint=compute_edition_rule_fingerprint(payload),
         )
 
     def get_pointer(self) -> dict[str, Any]:
@@ -131,7 +170,38 @@ class CanaryEditionStore:
             selected_version=ed.version,
             config_hash=ed.config_hash,
             is_canary=use_canary,
+            pointer_version=int(ptr["pointer_version"]),
+            rule_fingerprint=compute_edition_rule_fingerprint(ed.payload),
         )
+
+    def list_edition_versions(self, edition_id: str) -> list[dict[str, Any]]:
+        """List immutable archived versions of an edition (dictionary change history)."""
+        conn = self.store.connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT edition_id, version, config_hash, rule_fingerprint, payload_json,
+                       change_reason, created_at
+                FROM lexicon_edition_versions
+                WHERE edition_id = ?
+                ORDER BY version ASC;
+                """,
+                (edition_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            {
+                "edition_id": row["edition_id"],
+                "version": int(row["version"]),
+                "config_hash": row["config_hash"],
+                "rule_fingerprint": row["rule_fingerprint"],
+                "payload": json.loads(row["payload_json"]),
+                "change_reason": row["change_reason"],
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
 
     def update_edition_optimistic(
         self,
@@ -167,6 +237,7 @@ class CanaryEditionStore:
             payload["canary_pct"] = eff_pct
             payload["status"] = eff_status
             new_hash = compute_config_hash(payload)
+            new_payload_json = json.dumps(payload, ensure_ascii=False)
 
             cur = conn.execute(
                 """
@@ -179,7 +250,7 @@ class CanaryEditionStore:
                     eff_status,
                     eff_pct,
                     new_hash,
-                    json.dumps(payload, ensure_ascii=False),
+                    new_payload_json,
                     now_iso,
                     edition_id,
                     expected_version,
@@ -187,6 +258,16 @@ class CanaryEditionStore:
             )
             if cur.rowcount != 1:
                 raise StaleEditionError(edition_id, expected_version, actual_version)
+
+            _archive_edition_version(
+                conn,
+                edition_id=edition_id,
+                version=next_version,
+                config_hash=new_hash,
+                payload_json=new_payload_json,
+                change_reason="optimistic_update",
+                now_iso=now_iso,
+            )
 
             ptr = conn.execute("SELECT * FROM rollout_pointer WHERE slot_id = 'PRIMARY';").fetchone()
             if ptr is not None:
@@ -227,8 +308,15 @@ class CanaryEditionStore:
 
         return self.get_edition(edition_id)
 
-    def rollback_to_baseline(self, target_baseline_id: str, expected_pointer_version: int | None = None) -> LexiconEditionRecord:
-        """Set canary traffic to 0% and pin active baseline edition."""
+    def rollback_to_baseline_detailed(
+        self, target_baseline_id: str, expected_pointer_version: int | None = None
+    ) -> tuple[LexiconEditionRecord, dict[str, Any]]:
+        """Set canary traffic to 0% and pin the target baseline inside one transaction.
+
+        Returns the target edition plus the rollback boundary evidence (the pointer
+        generation before/after and the edition being withdrawn), used to build the
+        system's rollback fence for concurrent receipt adjudication.
+        """
         now_iso = datetime.now(timezone.utc).isoformat()
         conn = self.store.connect()
         try:
@@ -241,6 +329,13 @@ class CanaryEditionStore:
                 if int(ptr["pointer_version"]) != expected_pointer_version:
                     raise StaleEditionError("PRIMARY_POINTER", expected_pointer_version, int(ptr["pointer_version"]))
             ptr_ver = (int(ptr["pointer_version"]) + 1) if ptr is not None else 1
+            boundary = {
+                "pointer_version_before": int(ptr["pointer_version"]) if ptr is not None else None,
+                "pointer_version_after": ptr_ver,
+                "withdrawn_edition_id": ptr["canary_edition"] if ptr is not None else None,
+                "withdrawn_config_hash": ptr["active_config_hash"] if ptr is not None else None,
+                "previous_baseline_edition": ptr["baseline_edition"] if ptr is not None else None,
+            }
             conn.execute(
                 """
                 UPDATE rollout_pointer
@@ -255,4 +350,14 @@ class CanaryEditionStore:
             raise
         finally:
             conn.close()
-        return self.get_edition(target_baseline_id)
+        return self.get_edition(target_baseline_id), boundary
+
+    def rollback_to_baseline(
+        self, target_baseline_id: str, expected_pointer_version: int | None = None
+    ) -> LexiconEditionRecord:
+        """Set canary traffic to 0% and pin active baseline edition."""
+        edition, _boundary = self.rollback_to_baseline_detailed(
+            target_baseline_id=target_baseline_id,
+            expected_pointer_version=expected_pointer_version,
+        )
+        return edition

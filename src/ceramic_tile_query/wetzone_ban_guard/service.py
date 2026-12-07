@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any, Sequence
 
+from ceramic_tile_query.core import compute_rule_fingerprint
 from ceramic_tile_query.wetzone_ban_guard.contracts import (
     PolicyWindowOverlapError,
     WetZoneBanOrder,
@@ -18,10 +20,20 @@ from ceramic_tile_query.wetzone_ban_guard.wet_compliance import (
 
 
 class WetZoneBanGuardService:
-    """Enforces wet-zone low-slip/high-porosity ban orders with cached policy indexes."""
+    """Enforces wet-zone low-slip/high-porosity ban orders with cached policy indexes.
+
+    Caches are primarily keyed by ``(edition_id, config_hash)`` for the existing
+    invalidation contract, and additionally indexed by the stable rule-content
+    fingerprint so a pure rollout-percentage change (which bumps the full config
+    hash but not ``wetzone_policies``) keeps reusing the compiled policy table.
+    """
 
     def __init__(self) -> None:
         self._policy_cache: dict[tuple[str, str], tuple[dict[str, list[WetZonePolicy]], tuple[str, ...]]] = {}
+        self._content_policy_cache: dict[
+            tuple[str, str], tuple[dict[str, list[WetZonePolicy]], tuple[str, ...]]
+        ] = {}
+        self._config_fingerprint: dict[tuple[str, str], str] = {}
         self._invalidation_log: list[dict[str, str]] = []
 
     def _to_policies(self, raw_policies: Sequence[WetZonePolicy | dict[str, Any]]) -> list[WetZonePolicy]:
@@ -44,6 +56,10 @@ class WetZoneBanGuardService:
                 )
         return result
 
+    @staticmethod
+    def _fingerprint(policies: Sequence[WetZonePolicy | dict[str, Any]]) -> str:
+        return compute_rule_fingerprint([], policies)
+
     def check_window_overlaps(self, policies: Sequence[WetZonePolicy | dict[str, Any]]) -> list[dict[str, Any]]:
         """Return half-open effective-window overlap conflicts for inspection."""
         return detect_policy_window_overlaps(self._to_policies(policies))
@@ -55,19 +71,50 @@ class WetZoneBanGuardService:
         policies: Sequence[WetZonePolicy | dict[str, Any]],
         strict_windows: bool = True,
     ) -> bool:
-        """Compile and cache zone policies under (edition_id, config_hash)."""
+        """Compile and cache zone policies under (edition_id, config_hash) and rule fingerprint."""
         key = (edition_id, config_hash)
         if key in self._policy_cache:
             return True
         parsed = self._to_policies(policies)
-        self._policy_cache[key] = compile_policy_index(parsed, strict_windows=strict_windows)
+        compiled = compile_policy_index(parsed, strict_windows=strict_windows)
+        fp = self._fingerprint(policies)
+        self._policy_cache[key] = compiled
+        self._content_policy_cache[(edition_id, fp)] = compiled
+        self._config_fingerprint[key] = fp
         return False
+
+    def _resolve_index(
+        self,
+        edition_id: str,
+        config_hash: str,
+        policies: Sequence[WetZonePolicy | dict[str, Any]] | None,
+        strict_windows: bool,
+    ) -> tuple[dict[str, list[WetZonePolicy]], tuple[str, ...], bool]:
+        """Return compiled index plus a cache-hit flag, reusing content-addressed entries."""
+        key = (edition_id, config_hash)
+        if key in self._policy_cache:
+            index, warnings = self._policy_cache[key]
+            return index, warnings, True
+        if policies is None:
+            raise KeyError(f"WETZONE_POLICY_CACHE_MISS: {edition_id}@{config_hash[:12]}")
+        fp = self._fingerprint(policies)
+        content_key = (edition_id, fp)
+        if content_key in self._content_policy_cache:
+            index, warnings = self._content_policy_cache[content_key]
+            self._policy_cache[key] = (index, warnings)
+            self._config_fingerprint[key] = fp
+            return index, warnings, True
+        self.load_policies(edition_id, config_hash, policies, strict_windows=strict_windows)
+        index, warnings = self._policy_cache[key]
+        return index, warnings, False
 
     def invalidate_cache(self, edition_id: str | None = None, config_hash: str | None = None, reason: str = "rollout_update") -> int:
         """Evict cached wet-zone policy tables on edition rollout/rollback."""
         before = len(self._policy_cache)
         if edition_id is None and config_hash is None:
             self._policy_cache.clear()
+            self._content_policy_cache.clear()
+            self._config_fingerprint.clear()
         else:
             drop_keys = [
                 k for k in self._policy_cache
@@ -75,6 +122,9 @@ class WetZoneBanGuardService:
             ]
             for k in drop_keys:
                 del self._policy_cache[k]
+                fp = self._config_fingerprint.pop(k, None)
+                if fp is not None:
+                    self._content_policy_cache.pop((k[0], fp), None)
         evicted = before - len(self._policy_cache)
         self._invalidation_log.append(
             {"edition_id": edition_id or "*", "config_hash": config_hash or "*", "reason": reason, "evicted": str(evicted)}
@@ -90,13 +140,13 @@ class WetZoneBanGuardService:
         strict_windows: bool = True,
     ) -> WetZoneBanOrder:
         """Evaluate candidate tile spec against zone ban policies."""
-        key = (edition_id, config_hash)
-        if key not in self._policy_cache:
-            if policies is None:
-                raise KeyError(f"WETZONE_POLICY_CACHE_MISS: {edition_id}@{config_hash[:12]}")
-            self.load_policies(edition_id, config_hash, policies, strict_windows=strict_windows)
-        index, warnings = self._policy_cache[key]
-        return evaluate_wet_compliance(spec, index, warnings, edition_id, config_hash)
+        index, warnings, cache_hit = self._resolve_index(
+            edition_id, config_hash, policies, strict_windows
+        )
+        order = evaluate_wet_compliance(spec, index, warnings, edition_id, config_hash)
+        if cache_hit:
+            order = dataclasses.replace(order, cache_hit=True)
+        return order
 
     @property
     def invalidation_history(self) -> list[dict[str, str]]:

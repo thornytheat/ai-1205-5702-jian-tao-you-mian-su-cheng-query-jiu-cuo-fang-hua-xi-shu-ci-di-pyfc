@@ -63,5 +63,104 @@ class CeramicAuditVaultService:
         """Atomically export verification summary and ledger entries to JSON."""
         return self._journal.export_report_json(output_path)
 
+    # ------------------------------------------------- audit governance facade
+    # The governance adjudicator is composed lazily to keep the module DAG acyclic.
+
+    def governance(self):
+        """Return the :class:`AuditGovernanceService` bound to this vault store."""
+        from ceramic_tile_query.ceramic_audit_governance import AuditGovernanceService
+
+        return AuditGovernanceService(self._journal.store, audit_service=self)
+
+    def trace_ban_order(
+        self,
+        ban_order_id: str | None = None,
+        query_id: str | None = None,
+        entry_id: str | None = None,
+        as_of: str | None = None,
+    ):
+        """Trace the exact rule version behind a 禁代单 and its recognizability."""
+        return self.governance().trace_ban_order(
+            ban_order_id=ban_order_id, query_id=query_id, entry_id=entry_id, as_of=as_of
+        )
+
+    def reproduce_ban_order(
+        self,
+        ban_order_id: str | None = None,
+        query_id: str | None = None,
+        entry_id: str | None = None,
+        as_of: str | None = None,
+    ):
+        """Reproduce a historical ban verdict from its pinned rule snapshot."""
+        return self.governance().reproduce_ban_order(
+            ban_order_id=ban_order_id, query_id=query_id, entry_id=entry_id, as_of=as_of
+        )
+
+    def register_computed_receipt(self, **kwargs: Any):
+        """Register a computed-but-unjournaled receipt for concurrent adjudication."""
+        return self.governance().register_receipt(**kwargs)
+
+    def list_computed_receipts(self, status: str | None = None, limit: int = 500):
+        """List computed receipts and their adjudication state."""
+        return self.governance().list_receipts(status=status, limit=limit)
+
+    def adjudicate_pending_receipts(
+        self,
+        fence_id: str | None = None,
+        receipt_ids: list[str] | tuple[str, ...] | None = None,
+        commit_valid: bool = False,
+        record_misuse: bool = False,
+    ):
+        """Adjudicate computed-but-unjournaled receipts against rollback fences."""
+        return self.governance().adjudicate_pending_receipts(
+            fence_id=fence_id,
+            receipt_ids=receipt_ids,
+            commit_valid=commit_valid,
+            record_misuse=record_misuse,
+        )
+
+    def find_rollback_misuse(self, fence_id: str | None = None):
+        """Name post-rollback documents that used a withdrawn rule."""
+        return self.governance().find_rollback_misuse(fence_id=fence_id)
+
+    def record_rollback_fence(self, **kwargs: Any):
+        """Persist a rollback ordering barrier."""
+        return self.governance().record_rollback_fence(**kwargs)
+
+    def governance_overview(self) -> dict[str, Any]:
+        """Aggregate chain, fences, receipts, and misuse scan for the audit interface."""
+        return self.governance().governance_overview()
+
+    def verify_ban_order(
+        self,
+        ban_order_id: str | None = None,
+        query_id: str | None = None,
+        entry_id: str | None = None,
+        as_of: str | None = None,
+    ):
+        """Alias of :meth:`trace_ban_order` for the audit verification interface."""
+        return self.trace_ban_order(
+            ban_order_id=ban_order_id, query_id=query_id, entry_id=entry_id, as_of=as_of
+        )
+
+    def adjudicate_receipts(
+        self,
+        fence_id: str | None = None,
+        receipt_ids: list[str] | tuple[str, ...] | None = None,
+        commit_valid: bool = False,
+        record_misuse: bool = False,
+    ):
+        """Alias of :meth:`adjudicate_pending_receipts`."""
+        return self.adjudicate_pending_receipts(
+            fence_id=fence_id,
+            receipt_ids=receipt_ids,
+            commit_valid=commit_valid,
+            record_misuse=record_misuse,
+        )
+
+    def detect_rollback_misuse(self, fence_id: str | None = None):
+        """Alias of :meth:`find_rollback_misuse`."""
+        return self.find_rollback_misuse(fence_id=fence_id)
+
 
 __all__ = ["CeramicAuditVaultService", "VaultAuditEntry", "VaultVerificationReport"]

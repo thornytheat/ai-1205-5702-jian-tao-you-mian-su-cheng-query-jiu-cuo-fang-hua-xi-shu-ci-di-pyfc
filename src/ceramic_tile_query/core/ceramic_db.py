@@ -64,6 +64,47 @@ def compute_config_hash(payload: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+RULE_FINGERPRINT_SCHEMA = "ceramic-rule-content-v1"
+
+
+def _canonical_rule_sections(alias_rules: Any, wetzone_policies: Any) -> dict[str, Any]:
+    """Normalize rule sections (dicts or contract dataclasses) for content fingerprinting."""
+
+    def _canon(items: Any) -> list[Any]:
+        normalized: list[Any] = []
+        for item in items or []:
+            if hasattr(item, "to_dict") and callable(item.to_dict):
+                normalized.append(item.to_dict())
+            else:
+                normalized.append(item)
+        return normalized
+
+    return {
+        "alias_rules": _canon(alias_rules),
+        "wetzone_policies": _canon(wetzone_policies),
+    }
+
+
+def compute_rule_fingerprint(alias_rules: Any, wetzone_policies: Any | None = None) -> str:
+    """Fingerprint only the rule-bearing content (alias rewrite rules + wet-zone policies).
+
+    Unlike :func:`compute_config_hash`, this excludes rollout traffic parameters
+    (``canary_pct`` / ``version`` / ``status``), so a pure traffic-percentage
+    adjustment leaves the retrieval-correction and wet-zone rule results reusable.
+    """
+    material = _canonical_rule_sections(alias_rules, wetzone_policies)
+    encoded = json.dumps(material, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(f"{RULE_FINGERPRINT_SCHEMA}|".encode("utf-8") + encoded).hexdigest()
+
+
+def compute_edition_rule_fingerprint(edition_payload: dict[str, Any]) -> str:
+    """Compute the stable rule-content fingerprint of a versioned edition payload."""
+    return compute_rule_fingerprint(
+        edition_payload.get("alias_rules", []),
+        edition_payload.get("wetzone_policies", []),
+    )
+
+
 def atomic_write_json(target_path: str | Path, payload: Any) -> Path:
     """Write JSON atomically via same-directory tempfile + fsync + os.replace."""
     target = Path(target_path)
@@ -174,6 +215,70 @@ class CeramicWalStore:
                     prev_hash TEXT NOT NULL,
                     entry_hash TEXT NOT NULL,
                     created_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rule_fences (
+                    fence_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fence_id TEXT UNIQUE NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'ROLLBACK_BARRIER',
+                    action TEXT NOT NULL,
+                    target_edition_id TEXT NOT NULL,
+                    withdrawn_edition_id TEXT,
+                    target_config_hash TEXT NOT NULL DEFAULT '',
+                    withdrawn_config_hash TEXT,
+                    pointer_version_before INTEGER,
+                    pointer_version_after INTEGER,
+                    audit_entry_id TEXT,
+                    audit_seq_id INTEGER,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS computed_receipts (
+                    receipt_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    receipt_id TEXT UNIQUE NOT NULL,
+                    query_id TEXT NOT NULL,
+                    routing_key TEXT NOT NULL DEFAULT '',
+                    foreman_id TEXT NOT NULL DEFAULT '',
+                    edition_id TEXT NOT NULL,
+                    edition_version INTEGER,
+                    config_hash TEXT NOT NULL,
+                    rule_fingerprint TEXT NOT NULL DEFAULT '',
+                    applied_policy_id TEXT,
+                    ban_order_id TEXT,
+                    verdict TEXT NOT NULL DEFAULT '',
+                    pinned_pointer_version INTEGER,
+                    pin_bucket INTEGER,
+                    raw_query TEXT NOT NULL DEFAULT '',
+                    candidate_spec_json TEXT NOT NULL DEFAULT '{}',
+                    result_payload_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL,
+                    adjudication_json TEXT,
+                    fence_id TEXT,
+                    audit_entry_id TEXT,
+                    audit_seq_id INTEGER,
+                    computed_at TEXT NOT NULL,
+                    adjudicated_at TEXT
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lexicon_edition_versions (
+                    edition_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    rule_fingerprint TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL,
+                    change_reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (edition_id, version)
                 );
                 """
             )

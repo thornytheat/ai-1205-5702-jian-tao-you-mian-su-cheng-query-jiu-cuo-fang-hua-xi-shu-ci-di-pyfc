@@ -70,6 +70,7 @@ class WetZoneBanOrder:
     edition_id: str
     config_hash: str
     overlap_warnings: tuple[str, ...] = field(default_factory=tuple)
+    cache_hit: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -85,4 +86,5 @@ class WetZoneBanOrder:
             "edition_id": self.edition_id,
             "config_hash": self.config_hash,
             "overlap_warnings": list(self.overlap_warnings),
+            "cache_hit": self.cache_hit,
         }

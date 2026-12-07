@@ -39,6 +39,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("audit-verify", help="Verify hash-chain integrity and count conservation of audit vault.")
 
+    trace_cmd = sub.add_parser("audit-ban-trace", help="Trace the rule version behind a 禁代单 and recognizability.")
+    trace_cmd.add_argument("--ban-order-id", default=None, help="Ban order id, e.g. BAN-XXXXXXXXXX.")
+    trace_cmd.add_argument("--query-id", default=None, help="Query identifier.")
+    trace_cmd.add_argument("--entry-id", default=None, help="Audit entry id.")
+    trace_cmd.add_argument("--as-of", default=None, help="Optional YYYY-MM-DD recognition reference date.")
+
+    replay_cmd = sub.add_parser("audit-ban-reproduce", help="Reproduce a historical ban verdict from its pinned snapshot.")
+    replay_cmd.add_argument("--ban-order-id", default=None)
+    replay_cmd.add_argument("--query-id", default=None)
+    replay_cmd.add_argument("--entry-id", default=None)
+
+    adjudicate_cmd = sub.add_parser("audit-adjudicate-receipts", help="Adjudicate computed-pending receipts vs rollback fences.")
+    adjudicate_cmd.add_argument("--fence-id", default=None)
+    adjudicate_cmd.add_argument("--receipt-id", action="append", default=None, help="Restrict to a receipt id (repeatable).")
+    adjudicate_cmd.add_argument("--commit", action="store_true", help="Journal adjudicated-valid receipts.")
+    adjudicate_cmd.add_argument("--record-misuse", action="store_true", help="Record RULE_MISUSE_DETECTED events for invalid receipts.")
+
+    misuse_cmd = sub.add_parser("audit-rollback-misuse", help="Name post-rollback documents using withdrawn rules.")
+    misuse_cmd.add_argument("--fence-id", default=None)
+
+    sub.add_parser("audit-governance", help="Aggregate chain, fences, receipts, and misuse overview.")
+
     s_cmd = sub.add_parser("serve", help="Start pure-stdlib ThreadingHTTPServer JSON API.")
     s_cmd.add_argument("--host", default="0.0.0.0", help="Bind host address.")
     s_cmd.add_argument("--port", type=int, default=8000, help="Listen port.")
@@ -85,6 +107,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             output = pipeline.rollout_service.get_rollout_status()
     elif args.command == "audit-verify":
         output = pipeline.audit_service.verify_chain().to_dict()
+    elif args.command == "audit-ban-trace":
+        output = pipeline.governance_service.trace_ban_order(
+            ban_order_id=args.ban_order_id,
+            query_id=args.query_id,
+            entry_id=args.entry_id,
+            as_of=args.as_of,
+        ).to_dict()
+    elif args.command == "audit-ban-reproduce":
+        output = pipeline.governance_service.reproduce_ban_order(
+            ban_order_id=args.ban_order_id,
+            query_id=args.query_id,
+            entry_id=args.entry_id,
+        ).to_dict()
+    elif args.command == "audit-adjudicate-receipts":
+        output = pipeline.governance_service.adjudicate_pending_receipts(
+            fence_id=args.fence_id,
+            receipt_ids=args.receipt_id,
+            commit_valid=args.commit,
+            record_misuse=args.record_misuse,
+        ).to_dict()
+    elif args.command == "audit-rollback-misuse":
+        output = pipeline.governance_service.find_rollback_misuse(fence_id=args.fence_id).to_dict()
+    elif args.command == "audit-governance":
+        output = pipeline.governance_overview()
     else:
         parser.error(f"Unsupported command: {args.command}")
         return 2
